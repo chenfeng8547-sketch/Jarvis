@@ -1,0 +1,591 @@
+<!doctype html><meta charset="utf-8">
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script>
+let bridge, session, context, stream, processor, micSource, micHighpass, micMute, retry;
+let duplexMode = false, duplexEnd = 0, duplexTurn = -1, duplexClock, captureWatch;
+let duplexDeviceLabel = "", automaticInputLabel = "", automaticDevices = false;
+let duplexQuietUntil = 0, duplexMuteTimer, duplexMutedAt = 0;
+const duplexSources = new Set();
+function clearDuplex() {
+    clearInterval(duplexClock);
+    clearTimeout(duplexMuteTimer);
+    duplexQuietUntil = 0;
+    for (const source of duplexSources) { source.stop(); source.disconnect(); }
+    duplexSources.clear();
+    duplexEnd = 0;
+    duplexTurn = -1;
+}
+function playDuplex(id, turn, data, volume) {
+    if (!duplexMode || id !== session || !context || !stream) return;
+    const bytes = Uint8Array.from(atob(data), ch => ch.charCodeAt(0));
+    if (!bytes.length || bytes.length % 2) return;
+    const samples = new Int16Array(bytes.buffer);
+    const buffer = context.createBuffer(1, samples.length, 24000);
+    const output = buffer.getChannelData(0);
+    for (let i=0; i<samples.length; i++) output[i]=samples[i]/32768;
+    if (!outputGain || outputGain.context !== context) {
+        outputGain = context.createGain();
+        outputGain.connect(context.destination);
+    }
+    setOutputVolume(volume);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(outputGain);
+    const at = Math.max(context.currentTime + .008, duplexEnd);
+    duplexEnd = at + buffer.duration;
+    duplexSources.add(source);
+    source.onended = () => {
+        duplexSources.delete(source); source.disconnect();
+        if (!duplexSources.size && duplexTurn === turn && session === id) bridge.realtimeIdle(id, turn);
+    };
+    source.start(at);
+    if (duplexTurn !== turn) {
+        duplexTurn = turn;
+        clearInterval(duplexClock);
+        duplexClock = setInterval(() => {
+            if (!context || session !== id) return clearInterval(duplexClock);
+            const played = context.getOutputTimestamp?.().contextTime ?? context.currentTime - (context.baseLatency || 0);
+            if (played > at) { clearInterval(duplexClock); bridge.realtimePlayback(id, turn); }
+        }, 10);
+    }
+}
+const captureModules = new WeakMap();
+let externalPlayback = false, echoUntil = 0, enrollmentMode = false;
+let enrollmentFrames = null;
+let standbyMode = true;
+let captureSerial = 0, resetCapture = null;
+let outputSource = null, outputBuffer = null, outputTimer = null, outputLevelTimer = null;
+let outputSerial = 0, outputToken = null, outputSession = null, outputOffset = 0, outputStart = 0;
+let outputPaused = false;
+let outputGain = null, outputVolume = 1, readyTone = null;
+function setOutputVolume(value) {
+    outputVolume = Math.max(0, Math.min(1, value));
+    if (outputGain) outputGain.gain.value = performance.now() < duplexQuietUntil ? 0 : outputVolume;
+}
+function stopReadyTone() {
+    if (!readyTone) return;
+    readyTone.stop();
+    readyTone.disconnect();
+    readyTone = null;
+}
+function stopOutput() {
+    ++outputSerial;
+    stopReadyTone();
+    clearInterval(outputTimer);
+    clearInterval(outputLevelTimer);
+    outputTimer = null;
+    if (outputSource) {
+        outputSource.onended = null;
+        outputSource.stop();
+        outputSource.disconnect();
+        outputSource = null;
+    }
+    outputBuffer = null;
+    outputToken = null;
+    outputOffset = 0;
+    outputPaused = false;
+}
+function runOutput() {
+    const id = outputSession, token = outputToken, serial = outputSerial;
+    if (!context || !outputBuffer || session !== id || outputPaused || outputSource) return;
+    outputSource = context.createBufferSource();
+    outputSource.buffer = outputBuffer;
+    if (!outputGain || outputGain.context !== context) {
+        outputGain?.disconnect();
+        outputGain = context.createGain();
+        outputGain.connect(context.destination);
+    }
+    outputGain.gain.value = outputVolume;
+    outputSource.connect(outputGain);
+    outputStart = context.currentTime + 0.015;
+    outputSource.onended = () => {
+        if (serial !== outputSerial || session !== id) return;
+        clearInterval(outputTimer);
+        clearInterval(outputLevelTimer);
+        outputTimer = null;
+        outputSource.disconnect();
+        outputSource = outputBuffer = null;
+        setExternalPlayback(false);
+        bridge.playbackFinished(id, token);
+    };
+    setExternalPlayback(true);
+    outputSource.start(outputStart, Math.min(outputOffset, outputBuffer.duration));
+    outputTimer = setInterval(() => {
+        if (serial !== outputSerial || session !== id || !context) return;
+        const played = context.getOutputTimestamp
+            ? context.getOutputTimestamp().contextTime
+            : context.currentTime - (context.baseLatency || 0) - (context.outputLatency || 0);
+        if (played > outputStart) {
+            clearInterval(outputTimer);
+            outputTimer = null;
+            bridge.playbackStarted(id, token);
+            const samples = outputBuffer.getChannelData(0), rate = outputBuffer.sampleRate;
+            outputLevelTimer = setInterval(() => {
+                if (serial !== outputSerial || session !== id || !outputSource || outputPaused) return;
+                const clock = context.getOutputTimestamp
+                    ? context.getOutputTimestamp().contextTime
+                    : context.currentTime - (context.baseLatency || 0) - (context.outputLatency || 0);
+                const end = Math.min(samples.length, Math.floor((clock - outputStart + outputOffset) * rate));
+                let power = 0, count = 0;
+                for (let index = Math.max(0, end - Math.floor(rate * 0.04)); index < end; index += 8) {
+                    power += samples[index] ** 2;
+                    count++;
+                }
+                if (count) {
+                    const db = 20 * Math.log10(Math.max(0.001, Math.sqrt(power / count)));
+                    bridge.outputLevel(id, token, Math.round(Math.max(0, Math.min(100, (db + 60) * 2))));
+                }
+            }, 100);
+        }
+    }, 10);
+}
+function matchAudioDevice(devices, kind, label) {
+    const matches = devices.filter(item => item.kind === kind
+        && !['default', 'communications'].includes(item.deviceId)
+        && (item.label === label || item.label.startsWith(label + ' (')));
+    return matches.length === 1 ? matches[0].deviceId : '';
+}
+async function selectOutputDevice(audioContext, deviceLabel, current) {
+    let sink = '';
+    if (deviceLabel) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (!current()) return false;
+        sink = matchAudioDevice(devices, 'audiooutput', deviceLabel);
+        if (!sink && !automaticDevices) throw new Error('找不到所选播报设备：' + deviceLabel);
+    }
+    if (audioContext.setSinkId) {
+        if (audioContext.sinkId !== sink) {
+            try {
+                await audioContext.setSinkId(sink);
+            } catch (error) {
+                if (!sink || !automaticDevices) throw error;
+                if (!current()) return false;
+                await audioContext.setSinkId('');
+            }
+        }
+    } else if (sink && !automaticDevices) throw new Error('当前音频会话不支持切换播报设备');
+    return current();
+}
+async function playReadyTone(id, deviceLabel, volume) {
+    const audioContext = context, serial = outputSerial;
+    const current = () => session === id && context === audioContext && outputSerial === serial
+        && audioContext?.state === 'running' && stream?.getAudioTracks()[0]?.readyState === 'live'
+        && standbyMode && !duplexMode && !enrollmentMode;
+    if (!volume || !current()) return;
+    try {
+        if (!await selectOutputDevice(audioContext, deviceLabel, current) || !current()) return;
+        stopReadyTone();
+        const tone = audioContext.createOscillator();
+        const envelope = audioContext.createGain();
+        const start = audioContext.currentTime + .008;
+        const end = start + .12;
+        tone.frequency.setValueAtTime(880, start);
+        envelope.gain.setValueAtTime(0, start);
+        envelope.gain.linearRampToValueAtTime(.12 * volume, start + .012);
+        envelope.gain.linearRampToValueAtTime(0, end);
+        tone.connect(envelope).connect(audioContext.destination);
+        tone.onended = () => {
+            tone.disconnect();
+            envelope.disconnect();
+            if (readyTone === tone) readyTone = null;
+        };
+        tone.start(start);
+        readyTone = tone;
+        tone.stop(end);
+    } catch (error) {
+        if (current()) console.warn('接通提示音播放失败：' + error.message);
+    }
+}
+async function playOutput(id, token, data, deviceLabel = '', volume = 1) {
+    stopOutput();
+    setOutputVolume(volume);
+    const serial = outputSerial;
+    outputSession = id;
+    outputToken = token;
+    try {
+        if (!context || session !== id || !stream) throw new Error('麦克风音频会话尚未就绪');
+        const current = () => serial === outputSerial && session === id;
+        if (!await selectOutputDevice(context, deviceLabel, current) || !current()) return;
+        const raw = atob(data), bytes = Uint8Array.from(raw, char => char.charCodeAt(0));
+        // 本地合成传来的每个分块已经是可独立播放的 PCM WAV。
+        const decoded = pcmBuffer(context, bytes) || await context.decodeAudioData(bytes.buffer);
+        if (serial !== outputSerial || session !== id) return;
+        outputBuffer = decoded;
+        await context.resume();
+        if (serial === outputSerial && session === id) runOutput();
+    } catch (error) {
+        if (serial !== outputSerial || session !== id) return;
+        stopOutput();
+        setExternalPlayback(false);
+        bridge.playbackFailed(id, token, error.message);
+    }
+}
+function pcmBuffer(audioContext, bytes) {
+    if (bytes.byteLength < 44) return null;
+    const wav = new DataView(bytes.buffer);
+    if (wav.getUint32(0) !== 0x52494646 || wav.getUint32(8) !== 0x57415645) return null;
+    let channels = 0, rate = 0;
+    for (let offset = 12; offset + 8 <= wav.byteLength;) {
+        const kind = wav.getUint32(offset), size = wav.getUint32(offset + 4, true), start = offset + 8;
+        if (size > wav.byteLength - start) return null;
+        if (kind === 0x666d7420 && size >= 16) {
+            if (wav.getUint16(start, true) !== 1 || wav.getUint16(start + 14, true) !== 16) return null;
+            channels = wav.getUint16(start + 2, true);
+            rate = wav.getUint32(start + 4, true);
+        } else if (kind === 0x64617461 && [1, 2].includes(channels) && rate >= 8000 && rate <= 192000
+                   && size && size % (2 * channels) === 0) {
+            const output = audioContext.createBuffer(channels, size / (2 * channels), rate);
+            for (let channel = 0; channel < channels; channel++) {
+                const samples = output.getChannelData(channel);
+                for (let i = 0; i < samples.length; i++)
+                    samples[i] = wav.getInt16(start + 2 * (i * channels + channel), true) / 32768;
+            }
+            return output;
+        }
+        offset = start + size + (size % 2);
+    }
+    return null;
+}
+function pauseOutput(token) {
+    if (token !== outputToken || !context) return false;
+    outputPaused = true;
+    if (!outputSource) return true;
+    outputOffset += Math.max(0, context.currentTime - outputStart);
+    outputSource.onended = null;
+    outputSource.stop();
+    outputSource.disconnect();
+    outputSource = null;
+    clearInterval(outputTimer);
+    clearInterval(outputLevelTimer);
+    outputTimer = null;
+    setExternalPlayback(false);
+    return true;
+}
+function resumeOutput(token) {
+    if (token !== outputToken) return;
+    outputPaused = false;
+    if (!outputSource && outputBuffer) runOutput();
+}
+function finishCapture(id, serial) {
+    if (session === id && captureSerial === serial && resetCapture) resetCapture();
+}
+function setStandby(active) {
+    standbyMode = active;
+    if (micHighpass) micHighpass.frequency.value = 60;
+}
+function setEnrollment(active) {
+    if (enrollmentMode !== active) enrollmentFrames = active ? 0 : null;
+    enrollmentMode = active;
+}
+function requestEnrollmentSample() {
+    if (enrollmentMode && enrollmentFrames === null) enrollmentFrames = 0;
+}
+function setExternalPlayback(active) {
+    externalPlayback = active;
+    if (!active && context) echoUntil = context.currentTime + 0.18;
+}
+function closeMic() {
+    stopReadyTone();
+    clearInterval(captureWatch);
+    clearDuplex();
+    resetCapture = null;
+    clearTimeout(retry);
+    if (processor?.port) processor.port.close();
+    else if (processor) processor.onaudioprocess = null;
+    for (const node of [micSource, micHighpass, processor, micMute]) node?.disconnect();
+    micSource = micHighpass = processor = micMute = null;
+    if (stream) { stream.getTracks().forEach(track => track.stop()); stream = null; }
+}
+async function stop(releaseId) {
+    stopOutput();
+    session = null;
+    closeMic();
+    const previous = context;
+    context = null;
+    echoUntil = 0;
+    externalPlayback = false;
+    if (previous && previous.state !== "closed") {
+        try {
+            await previous.close();
+        } catch (error) {
+            if (releaseId != null) bridge.captureReleaseFailed(releaseId, error.message);
+            return;
+        }
+    }
+    if (releaseId != null) bridge.captureReleased(releaseId);
+}
+async function captureProcessor(audioContext) {
+    if (audioContext.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+        try {
+            if (!captureModules.has(audioContext)) {
+                const source = `class JarvisCapture extends AudioWorkletProcessor {
+                    constructor() { super(); this.frame = new Float32Array(1024); this.offset = 0; }
+                    process(inputs) {
+                        const input = inputs[0]?.[0];
+                        if (!input) return true;
+                        for (const sample of input) {
+                            this.frame[this.offset++] = sample;
+                            if (this.offset === this.frame.length) {
+                                this.port.postMessage(this.frame, [this.frame.buffer]);
+                                this.frame = new Float32Array(1024);
+                                this.offset = 0;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                registerProcessor('jarvis-capture', JarvisCapture);`;
+                const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+                captureModules.set(audioContext, audioContext.audioWorklet.addModule(url)
+                    .finally(() => URL.revokeObjectURL(url)));
+            }
+            await captureModules.get(audioContext);
+            return new AudioWorkletNode(audioContext, 'jarvis-capture', {channelCount: 1});
+        } catch (error) {
+            console.warn('音频线程不可用，沿用兼容收音', error.name);
+        }
+    }
+    return audioContext.createScriptProcessor(1024, 1, 1);
+}
+async function start(id, device = '', enrolling = enrollmentMode, standby = standbyMode, recordingMs = 7000) {
+    setEnrollment(enrolling);
+    if (enrolling) requestEnrollmentSample();
+    setStandby(standby);
+    session = id;
+    closeMic();
+    try {
+        const getCapture = deviceId => navigator.mediaDevices.getUserMedia({
+            audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+                    ...(deviceId ? {deviceId: {exact: deviceId}} : {})}
+        });
+        const label = automaticInputLabel;
+        let selected = device;
+        if (label) {
+            selected = matchAudioDevice(await navigator.mediaDevices.enumerateDevices(), 'audioinput', label);
+            if (session !== id) return;
+        }
+        let capture;
+        try {
+            capture = await getCapture(selected);
+        } catch (error) {
+            if (!label || !selected || session !== id) throw error;
+            capture = await getCapture('');
+        }
+        if (session !== id) { capture.getTracks().forEach(track => track.stop()); return; }
+        stream = capture;
+        if (label && !selected) {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            if (session !== id) return;
+            selected = matchAudioDevice(devices, 'audioinput', label);
+            if (selected && capture.getAudioTracks()[0]?.getSettings().deviceId !== selected) {
+                try {
+                    const preferred = await getCapture(selected);
+                    if (session !== id) { preferred.getTracks().forEach(track => track.stop()); return; }
+                    capture.getTracks().forEach(track => track.stop());
+                    stream = capture = preferred;
+                } catch (error) {
+                    if (session !== id) return;
+                    console.warn('耳机麦克风暂不可用，使用系统默认输入', error.name);
+                }
+            }
+        }
+        if (!context) {
+            try {
+                context = new AudioContext({sampleRate: 16000});
+            } catch (error) {
+                context = new AudioContext();
+            }
+        }
+        await context.resume();
+        if (session !== id) return;
+        if ((duplexMode || automaticDevices) && !await selectOutputDevice(
+            context, duplexDeviceLabel, () => session === id && stream === capture
+        )) {
+            return;
+        }
+        const activeContext = context;
+        const captureNode = await captureProcessor(activeContext);
+        if (session !== id || stream !== capture || context !== activeContext) {
+            captureNode.port?.close();
+            captureNode.disconnect();
+            return;
+        }
+        processor = captureNode;
+        micSource = context.createMediaStreamSource(stream);
+        micMute = context.createGain();
+        micMute.gain.value = 0;
+        micHighpass = context.createBiquadFilter();
+        micHighpass.type = "highpass";
+        micHighpass.frequency.value = 60;
+        micHighpass.Q.value = 0.707;
+        micSource.connect(micHighpass).connect(processor).connect(micMute).connect(context.destination);
+        let ring = [], consecutive = 0, silence = 0, speaking = false, noise = 0.00045;
+        let meterTime = 0, peak = 0;
+        resetCapture = () => {
+            ring = [];
+            consecutive = silence = 0;
+            speaking = false;
+        };
+        const startupNoise = [];
+        let measuringNoise = !enrollmentMode;
+        const sendFrames = (frames, trailingSilence = 0) => {
+            const total = frames.reduce((sum, frame) => sum + frame.length, 0);
+            const pcm = new Int16Array(total);
+            let offset = 0;
+            for (const frame of frames) {
+                for (const sample of frame)
+                    pcm[offset++] = Math.max(-32768, Math.min(32767, sample * 32768));
+            }
+            const bytes = new Uint8Array(pcm.buffer);
+            let binary = "";
+            for (let index = 0; index < bytes.length; index += 8192)
+                binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+            bridge.frame(id, btoa(binary), captureSerial, trailingSilence);
+        };
+        const frameMs = 1024000 / context.sampleRate;
+        let firstReal = true, lastReal = performance.now(), phase = 0, sum = 0, count = 0;
+        let duplexFloor = .002, onsetMs = 0, mutedTurn = -1;
+        const track = capture.getAudioTracks()[0];
+        if (duplexMode) {
+            captureWatch = setInterval(() => {
+                if (session === id && performance.now() - lastReal > 2500) {
+                    firstReal = true;
+                    bridge.status(id, activeContext.state !== 'running' ? '音频已暂停，请重新开麦' : '麦克风没有采集数据，请检查输入设备');
+                }
+            }, 2000);
+        }
+        const onFrame = frame => {
+            if (session !== id || processor !== captureNode
+                || activeContext.state !== 'running' || track.readyState !== 'live' || track.muted) return;
+            const energy = Math.sqrt(frame.reduce((sum, x) => sum + x*x, 0) / frame.length);
+            peak = Math.max(peak, energy);
+            meterTime += frameMs;
+            if (meterTime >= 100) {
+                const db = 20 * Math.log10(Math.max(peak, 0.001));
+                bridge.level(id, Math.round(Math.max(0, Math.min(100, (db + 60) * 2))));
+                meterTime = 0;
+                peak = 0;
+            }
+            if (duplexMode && !enrollmentMode) {
+                lastReal = performance.now();
+                if (!duplexSources.size) {
+                    onsetMs = 0;
+                    if (energy < .025) duplexFloor = .97 * duplexFloor + .03 * energy;
+                } else if (outputGain && duplexTurn !== mutedTurn) {
+                    // 共用音频会话已开 AEC。疑似插话先暂时静音，云端确认后再取消工具与旧队列。
+                    onsetMs = energy > Math.max(.006, duplexFloor * 3.5)
+                        ? onsetMs + frame.length * 1000 / activeContext.sampleRate : 0;
+                    if (onsetMs >= 100) {
+                        mutedTurn = duplexTurn;
+                        duplexMutedAt = Date.now();
+                        duplexQuietUntil = performance.now() + 1400;
+                        outputGain.gain.value = 0;
+                        clearTimeout(duplexMuteTimer);
+                        duplexMuteTimer = setTimeout(() => {
+                            duplexQuietUntil = 0;
+                            setOutputVolume(outputVolume);
+                        }, 1400);
+                    }
+                }
+                if (firstReal) { firstReal = false; bridge.status(id, '在听'); }
+                const pcm = [];
+                let maximum = 0;
+                for (const value of frame) {
+                    maximum = Math.max(maximum, Math.abs(value));
+                    sum += value; count++; phase += 16000;
+                    if (phase >= activeContext.sampleRate) {
+                        pcm.push(Math.max(-32768, Math.min(32767, Math.round(sum/count*32768))));
+                        phase -= activeContext.sampleRate; sum = 0; count = 0;
+                    }
+                }
+                const bytes = new Uint8Array(Int16Array.from(pcm).buffer);
+                bridge.realtimeFrame(id, btoa(String.fromCharCode(...bytes)), maximum);
+                return;
+            }
+            if (enrollmentMode) {
+                if (enrollmentFrames === null) return;
+                if (enrollmentFrames === 0) bridge.begin(id, context.sampleRate, ++captureSerial);
+                sendFrames([frame]);
+                enrollmentFrames += frame.length;
+                if (enrollmentFrames >= recordingMs * context.sampleRate / 1000) {
+                    enrollmentFrames = null;
+                    bridge.end(id, 0, captureSerial);
+                }
+                return;
+            }
+            const outputAudible = externalPlayback || context.currentTime < echoUntil;
+            const sharedPlayback = outputSource !== null;
+            const quietWake = !outputAudible;
+            if (measuringNoise) {
+                if (quietWake) {
+                    // 测噪期间也把帧留在预卷环里，避免开麦第一句的前 180ms 被丢掉。
+                    ring.push(frame.slice());
+                    const preroll = Math.ceil((standbyMode ? 650 : 420) / frameMs);
+                    if (ring.length > preroll) ring.splice(0, ring.length - preroll);
+                    startupNoise.push(energy);
+                    if (startupNoise.length * frameMs < 180) return;
+                    startupNoise.sort((a, b) => a - b);
+                    noise = Math.max(0.00035, Math.min(0.02, startupNoise[Math.floor(startupNoise.length / 2)]));
+                }
+                measuringNoise = false;
+                bridge.status(id, "在听");
+            }
+            // 同会话播报已有回声消除，不再用独立播放器的高门槛遮住较轻的插话。
+            const onset = sharedPlayback ? Math.max(0.003, noise * 2.6)
+                : outputAudible ? Math.max(0.025, noise * 4)
+                : quietWake ? Math.max(0.0012, noise * 2.6) : Math.max(0.006, noise * 2.2);
+            const release = Math.max(sharedPlayback ? 0.0012 : quietWake ? 0.00085 : 0.006, noise * 1.8);
+            const loud = energy > (speaking ? release : onset);
+            if (!speaking && !outputAudible && !loud)
+                noise = Math.max(quietWake ? 0.00035 : 0.001, Math.min(0.02, noise * 0.97 + energy * 0.03));
+            if (!speaking) {
+                ring.push(frame.slice());
+                const preroll = Math.ceil((standbyMode ? 650 : 420) / frameMs);
+                if (ring.length > preroll) ring.splice(0, ring.length - preroll);
+                consecutive = loud ? consecutive + 1 : 0;
+                if (consecutive < (outputAudible && !sharedPlayback ? 4 : 2)) return;
+                speaking = true;
+                bridge.begin(id, context.sampleRate, ++captureSerial);
+                sendFrames(ring);
+                ring = [];
+            } else {
+                silence = loud ? 0 : silence + frameMs;
+                sendFrames([frame], silence);
+            }
+        };
+        if (captureNode.port) captureNode.port.onmessage = event => onFrame(event.data);
+        else captureNode.onaudioprocess = event => onFrame(event.inputBuffer.getChannelData(0));
+        for (const track of stream.getTracks()) track.onended = () => {
+            if (device) fallbackDevice(id);
+            else if (automaticDevices) reconnect(id, "麦克风已断开", '', recordingMs, true);
+            else reconnect(id, "麦克风已断开", device, recordingMs);
+        };
+        if ((!duplexMode || automaticDevices) && !measuringNoise) bridge.status(id, "在听");
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        if (session === id)
+            bridge.devices(id, JSON.stringify(devices.filter(item => item.kind === "audioinput")
+                .map(item => ({id: item.deviceId, label: item.label}))));
+    } catch (error) {
+        if (device && ["NotFoundError", "OverconstrainedError"].includes(error.name))
+            fallbackDevice(id);
+        else
+            reconnect(id, error.message, device, recordingMs, automaticDevices &&
+                ["NotFoundError", "NotReadableError", "OverconstrainedError", "AbortError"].includes(error.name));
+    }
+}
+function fallbackDevice(id) {
+    if (session !== id) return;
+    closeMic();
+    bridge.deviceUnavailable(id);
+}
+function reconnect(id, reason, device, recordingMs, switching = false) {
+    if (session !== id) return;
+    closeMic();
+    bridge.end(id);
+    bridge.status(id, switching ? "正在重新连接音频设备" : "麦克风故障：" + reason);
+    retry = setTimeout(() => start(id, device, enrollmentMode, standbyMode, recordingMs), switching ? 500 : 2500);
+}
+new QWebChannel(qt.webChannelTransport, channel => { bridge = channel.objects.voice; bridge.loaded(); });
+</script>
+
+

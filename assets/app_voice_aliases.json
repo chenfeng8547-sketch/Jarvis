@@ -1,0 +1,22 @@
+{
+  "certain": {
+    "Origin": [
+      "oringin"
+    ],
+    "SolidWorks": [
+      "swork",
+      "solidworks2025"
+    ]
+  },
+  "uncertain": {
+    "Origin": [
+      "orng",
+      "orange",
+      "数据分析软件"
+    ],
+    "SolidWorks": [
+      "solid",
+      "cad"
+    ]
+  }
+}
