@@ -1,0 +1,14 @@
+{
+  "name": "贾维斯",
+  "short_name": "贾维斯",
+  "description": "用户的随身助理：语音对话、记忆与电脑操作。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101316",
+  "theme_color": "#101316",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

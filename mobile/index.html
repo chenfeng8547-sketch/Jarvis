@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101316">
+<title>贾维斯</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css?v=usb-sync-2">
+</head>
+<body>
+<header>
+  <button id="settings-button" class="icon-button" aria-label="设置">⋯</button>
+  <div class="title">
+    <strong>贾维斯</strong>
+    <span id="status">未连接</span>
+  </div>
+  <span id="dot" class="dot"></span>
+</header>
+
+<main id="conversation" aria-live="polite"></main>
+
+<footer>
+  <button id="mic-button" class="mic" type="button" aria-pressed="false">打开麦克风</button>
+  <form id="text-form">
+    <input id="text-input" type="text" autocomplete="off" placeholder="打字也行" enterkeyhint="send">
+    <button type="submit" class="send">发送</button>
+  </form>
+  <button id="stop-button" class="stop" hidden>停止</button>
+</footer>
+
+<div id="settings" class="sheet" hidden>
+  <div class="sheet-body">
+    <h2>连接电脑</h2>
+    <label>电脑地址
+      <input id="server-input" type="url" placeholder="http://192.168.1.5:8765">
+    </label>
+    <label>配对码
+      <input id="pair-input" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字">
+    </label>
+    <label>运行模式
+      <select id="mode-input">
+        <option value="auto">自动（连不上电脑就用本地）</option>
+        <option value="online">只用电脑</option>
+        <option value="offline">只用手机本地</option>
+      </select>
+    </label>
+    <div id="native-row" hidden>
+      <label>离线对话模型
+        <select id="local-model">
+          <option value="0.6">Qwen3 0.6B（默认）</option>
+          <option value="1.7">Qwen3 1.7B（约 1.28 GB）</option>
+        </select>
+      </label>
+      <p class="hint" id="model-status">本地模型：检查中…</p>
+      <div class="sheet-actions">
+        <button id="download-button">下载本地模型</button>
+        <button id="sync-button">同步电脑人设</button>
+      </div>
+    </div>
+    <label class="row">
+      <input id="speak-input" type="checkbox" checked>
+      用语音播报回答
+    </label>
+    <p class="hint">麦克风需要在 https 或 localhost 下使用。局域网可用 USB 执行
+      <code>adb reverse tcp:8765 tcp:8765</code> 后打开 <code>http://localhost:8765</code>；
+      或在电脑生成自签证书并在手机安装。</p>
+    <div class="sheet-actions">
+      <button id="pair-button" class="primary">连接并配对</button>
+      <button id="disconnect-button">断开并清除配对</button>
+      <button id="close-settings">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=voice-turn-2"></script>
+</body>
+</html>

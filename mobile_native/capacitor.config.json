@@ -1,0 +1,9 @@
+{
+  "appId": "org.jarvisassistant.app",
+  "appName": "贾维斯",
+  "webDir": "../mobile",
+  "server": {
+    "androidScheme": "http",
+    "appStartPath": "/?native=usb-sync-1"
+  }
+}
